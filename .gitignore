@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.DS_Store
+.env
+.streamlit/secrets.toml
+private/
+*_english.txt
+*.[oO][pP][uU][sS]
+*.[oO][gG][gG]
+*.[oO][gG][aA]
+*.[mM]4[aA]
+*.[mM][pP][34]
+*.[wW][aA][vV]
+*.[aA][aA][cC]
+*.[wW][eE][bB][mM]
+*.[fF][lL][aA][cC]

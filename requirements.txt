@@ -1,0 +1,4 @@
+faster-whisper==1.2.1
+# Faster-Whisper 1.2.1 uses PyAV's metadata_errors argument.
+av>=16,<17
+streamlit>=1.45,<2
