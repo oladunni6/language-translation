@@ -1,97 +1,142 @@
+from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
-from pathlib import Path
 import logging
+from pathlib import Path
 
 import streamlit as st
 from av.error import FFmpegError
-from faster_whisper import WhisperModel
+
+from translation import BASELINE, GermanToEnglish, SpeechLine, load_speech_model, recognize
 
 
-MODEL_NAME = "large-v3"
 AUDIO_TYPES = ["opus", "ogg", "m4a", "mp3", "wav", "aac", "mp4", "webm", "flac", "oga"]
+MODEL_LABELS = {
+    BASELINE: "Whisper large-v3 · direct to English",
+    "swiss-turbo": "Swiss German Whisper Turbo",
+    "flix": "Flix Swiss German Full",
+}
+
+
+@dataclass
+class Result:
+    lines: list[SpeechLine]
+    english: str | None
+
+
+@st.cache_resource(max_entries=1, show_spinner=False)
+def speech_model(model_key: str):
+    return load_speech_model(model_key)
 
 
 @st.cache_resource(show_spinner=False)
-def load_model() -> WhisperModel:
-    return WhisperModel(MODEL_NAME, device="cpu", compute_type="int8")
+def text_translator() -> GermanToEnglish:
+    return GermanToEnglish()
 
 
-def translate_audio(audio: BytesIO, model: WhisperModel) -> str:
-    segments, _ = model.transcribe(
-        audio,
-        language="de",
-        task="translate",
-        vad_filter=True,
-    )
-    return " ".join(segment.text.strip() for segment in segments).strip()
+def run_recognition(audio: BytesIO, model_key: str) -> list[SpeechLine] | None:
+    if st.session_state.get("loaded_model") != model_key:
+        speech_model.clear()
+        st.session_state.pop("loaded_model", None)
+    try:
+        with st.spinner("Loading the speech model. First use downloads its weights."):
+            model = speech_model(model_key)
+            st.session_state["loaded_model"] = model_key
+    except Exception:
+        logging.exception("Could not load the speech model")
+        st.error("The speech model could not load. Check disk space, memory, and the Terminal output.")
+        return None
+
+    try:
+        with st.spinner("Processing the voice note…"):
+            return recognize(audio, model, model_key)
+    except (FFmpegError, ValueError):
+        logging.exception("Could not process the audio")
+        st.error("This audio could not be processed. Try re-exporting the original voice note.")
+    except Exception:
+        logging.exception("Speech recognition failed")
+        st.error("Speech recognition stopped before finishing. See the Terminal output.")
+    return None
+
+
+def render_result(model_key: str, result: Result, stem: str) -> None:
+    st.subheader(MODEL_LABELS[model_key])
+    if not result.lines:
+        st.warning("The model found no speech in this file.")
+        return
+
+    suffix = "" if model_key == BASELINE else f"_{model_key}"
+    if result.english:
+        st.text(result.english)
+        st.download_button(
+            "Download English",
+            data=result.english,
+            file_name=f"{stem}{suffix}_english.txt",
+            mime="text/plain",
+            key=f"{model_key}_english",
+        )
+
+    if model_key != BASELINE:
+        transcript = "\n".join(
+            f"[{int(line.start) // 60:02d}:{int(line.start) % 60:02d}] {line.text}"
+            for line in result.lines
+        )
+        with st.expander("Timestamped Standard German transcript"):
+            st.text(transcript)
+            st.download_button(
+                "Download German",
+                data=transcript,
+                file_name=f"{stem}{suffix}_german.txt",
+                mime="text/plain",
+                key=f"{model_key}_german",
+            )
 
 
 st.set_page_config(page_title="Voice Note Translator")
 st.title("Voice Note Translator")
 st.caption("Swiss German audio → English text")
-st.write("Choose one WhatsApp voice note from your computer. Translation runs locally.")
+st.write("Choose one voice note and try different models on the same audio. Processing runs locally.")
 voice_note = st.file_uploader("Voice note", type=AUDIO_TYPES)
-st.caption("The first translation downloads the model (about 3.1 GB). Later runs reuse it.")
-
-if voice_note is None:
-    st.session_state.pop("translation", None)
-    st.stop()
-
-if not voice_note.size:
-    st.session_state.pop("translation", None)
-    st.error("This file is empty. Choose the original voice note.")
+if voice_note is None or not voice_note.size:
+    st.session_state.pop("file_digest", None)
+    st.session_state.pop("results", None)
+    if voice_note is not None:
+        st.error("This file is empty. Choose the original voice note.")
     st.stop()
 
 audio_data = voice_note.getbuffer()
 file_digest = sha256(audio_data).hexdigest()
-result = st.session_state.get("translation")
-if result and result[0] != file_digest:
-    st.session_state.pop("translation")
-    result = None
+if st.session_state.get("file_digest") != file_digest:
+    st.session_state["file_digest"] = file_digest
+    st.session_state["results"] = {}
+results = st.session_state["results"]
+
+st.audio(voice_note.getvalue(), format=voice_note.type or "audio/wav")
+model_key = st.selectbox("Speech model", list(MODEL_LABELS), format_func=MODEL_LABELS.__getitem__)
+st.caption("First use downloads each model. Cached weights are reused on later runs.")
 
 if st.button("Translate to English", type="primary"):
-    st.session_state.pop("translation", None)
-    result = None
+    result = results.get(model_key)
+    if result is None:
+        lines = run_recognition(BytesIO(audio_data), model_key)
+        if lines is not None:
+            english = " ".join(line.text for line in lines) if model_key == BASELINE else None
+            result = results[model_key] = Result(lines, english)
 
-    try:
-        with st.spinner("Loading the model. The first run downloads it before translating."):
-            model = load_model()
-    except Exception:
-        logging.exception("Could not load the translation model")
-        st.error(
-            "The model could not load. Check your internet connection and available disk "
-            "space for the first download. See the Terminal output for details."
-        )
-        st.stop()
+    if model_key != BASELINE and result and result.lines and result.english is None:
+        try:
+            with st.spinner("Translating the German transcript into English…"):
+                result.english = text_translator().translate(result.lines)
+        except Exception:
+            logging.exception("German-to-English translation failed")
+            st.error("English translation failed. The German transcript is available below.")
 
-    try:
-        with st.spinner("Translating the voice note…"):
-            english = translate_audio(BytesIO(audio_data), model)
-    except (FFmpegError, ValueError):
-        logging.exception("Could not decode or process the audio")
-        st.error("This audio could not be processed. Try re-exporting the voice note or using another file.")
-        st.stop()
-    except Exception:
-        logging.exception("Translation failed")
-        st.error("Translation stopped before it finished. See the Terminal output for details.")
-        st.stop()
-
-    result = (file_digest, english)
-    st.session_state["translation"] = result
-
-if result is not None:
-    english = result[1]
-    if not english:
-        st.warning("The model found no speech to translate in this file.")
-        st.stop()
-
-    st.subheader("English translation")
-    st.text(english)
-    st.download_button(
-        "Download translation",
-        data=english,
-        file_name=f"{Path(voice_note.name).stem}_english.txt",
-        mime="text/plain",
-    )
-    st.caption("Names and strongly regional expressions can come through incorrectly.")
+stem = Path(voice_note.name).stem
+if model_key != BASELINE and BASELINE in results and model_key in results:
+    baseline_column, swiss_column = st.columns(2)
+    with baseline_column:
+        render_result(BASELINE, results[BASELINE], stem)
+    with swiss_column:
+        render_result(model_key, results[model_key], stem)
+elif model_key in results:
+    render_result(model_key, results[model_key], stem)
